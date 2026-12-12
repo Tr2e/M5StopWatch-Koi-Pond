@@ -1,5 +1,7 @@
 # 锦鲤池 · Koi Pond
 
+**[在线试玩](https://tr2e.com.cn/M5StopWatch-Koi-Pond/tools/koi/design.html)** · **[用 M5Burner 烧录](https://burner.m5stack.com/KQ2ZH8)**
+
 ![M5StopWatch 锦鲤池封面，一条红白锦鲤展开双鳍](assets/cover.png)
 
 给 M5Stack StopWatch 圆屏做的互动锦鲤池。轻点水面，鱼饵落下，两道明暗不同的波纹向外散开。锦鲤转身游近，张嘴吸走鱼饵，浮叶也跟着水波轻轻起伏。
@@ -8,7 +10,8 @@
 
 ## 先试一试
 
-下载源码后，用浏览器打开 [tools/koi/design.html](tools/koi/design.html)，无需启动服务器。点击水面可以指定落点，点击「投饵」会随机投下一粒鱼饵。网页预览使用 Canvas 绘制，设备上的字符和亮度会略有不同。
+- **浏览器试玩**　打开[在线锦鲤池](https://tr2e.com.cn/M5StopWatch-Koi-Pond/tools/koi/design.html)，轻点水面指定投饵位置，或按「投饵」随机投下一粒鱼饵。下载源码后也可以直接打开 `tools/koi/design.html` 离线试玩。
+- **手表烧录**　用 USB 连接 M5Stack StopWatch，打开 [M5Burner 固件页](https://burner.m5stack.com/KQ2ZH8)，点击「Burn to device」按提示烧录，无需自行编译。烧录前请备份需要保留的数据。
 
 ## 构建与烧录
 
