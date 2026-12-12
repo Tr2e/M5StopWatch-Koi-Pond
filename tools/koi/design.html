@@ -1,0 +1,772 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>锦鲤池 · Koi Pond</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; min-height: 100svh; padding: 28px 16px;
+      display: grid; place-items: center; background: #101313; color: #f4f1e9;
+      font: 15px/1.6 system-ui, sans-serif;
+    }
+    main { width: min(100%, 466px); min-width: 0; text-align: center; }
+    h1 { margin: 0; font-size: 23px; font-weight: 600; letter-spacing: .1em; }
+    span { margin-left: 12px; color: #c6cec8; font: 14px monospace; letter-spacing: .04em; }
+    canvas {
+      display: block; width: 100%; height: auto; margin: 22px 0; border-radius: 50%;
+      box-shadow: 0 0 0 1px #2c3432; touch-action: manipulation; cursor: crosshair;
+    }
+    button {
+      min-width: 104px; min-height: 44px; margin: 0 5px; border: 1px solid #47514d;
+      border-radius: 24px; background: transparent; font: inherit; color: inherit; cursor: pointer;
+    }
+    [data-feed] { background: #ffc3a4; color: #271309; border-color: transparent; }
+    button:hover { border-color: #f5f1ea; }
+    button:focus-visible { outline: 2px solid #f5f1ea; outline-offset: 3px; }
+    p { margin: 14px 0 0; font-size: 13px; color: #a3b3ad; }
+    output { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  </style>
+</head>
+<body>
+<main id="stopwatch-koi-pond">
+  <h1>锦鲤池<span lang="en">Koi Pond</span></h1>
+  <canvas width="466" height="466" role="img" aria-label="黑色水面上浮着几片圆叶，锦鲤在叶下游动。"></canvas>
+  <output aria-live="polite"></output>
+  <button type="button" data-feed>投饵</button>
+  <button type="button" data-pause>暂停</button>
+  <p>轻点水面，在指尖落下的地方投饵。</p>
+</main>
+<script>
+(() => {
+  const root=document.getElementById('stopwatch-koi-pond');
+  const canvas=root.querySelector('canvas'), ctx=canvas.getContext('2d');
+  const status=root.querySelector('output'), feedButton=root.querySelector('[data-feed]');
+  const pauseButton=root.querySelector('[data-pause]');
+  const W=canvas.width,H=canvas.height,R=W/2,cols=66,rows=46,cw=W/cols,ch=H/rows;
+  const {sin,cos,exp,sqrt,PI,hypot}=Math;
+  const clamp=x=>Math.max(0,Math.min(1,x));
+  const smooth=(lo,hi,x)=>{const t=clamp((x-lo)/(hi-lo));return t*t*(3-2*t);};
+  const wrap=a=>Math.atan2(sin(a),cos(a));
+  const rgba=(r,g,b,a=1)=>'rgba('+Math.round(r)+','+Math.round(g)+','+Math.round(b)+','+a+')';
+  const ramp=" .:;!otxXS8%#@";
+  function buffer(w,h){const c=document.createElement('canvas');c.width=w;c.height=h;return c.getContext('2d');}
+  const keys=buffer(W,H),glow=buffer(cols,rows);
+  const glowFrame=glow.createImageData(cols,rows);
+  const glowInput=new Uint8Array(cols*rows*3),glowHorizontal=new Uint8Array(cols*rows*3);
+  const rippleLevels=new Uint8Array(cols*rows);
+  const rippleLife=1.45,rippleReach=60,rippleBins=2*rippleReach+2;
+  const leadBand=new Uint8Array(rippleBins),returnBand=new Uint8Array(rippleBins);
+  const sub=2,sw=cols*sub,sh=rows*sub;
+  const frame=new ImageData(sw,sh);
+  const sums=new Float32Array(cols*rows*3),keyOfPixel=new Uint16Array(sw*sh);
+  for(let y=0;y<sh;y++) for(let x=0;x<sw;x++)
+    keyOfPixel[y*sw+x]=3*(Math.floor(y/sub)*cols+Math.floor(x/sub));
+  const bodySections=44,bodyLength=169,bodyScale=.67;
+  const fish={x:277,y:206,yaw:-.57,speed:66,beat:3.1};
+  const frontLength=bodyLength*.25;
+  let curvature=0,desiredCurvature=0,turnLoad=0;
+  const between=(a,b)=>a+(b-a)*Math.random();
+  const pads=[], pellets=[], landingRipples=[];
+  let clock=0,state='wander',meal=null,route={x:353,y:150},routeUntil=2.8;
+  let exitAt=between(9,16),excursion=0,outsideTurn=1,returnAt=0;
+  let speedAt=1.9,glideSpeed=51,drive=.7,driveGoal=.65;
+  let noticeAt=0,sipAge=0,sipStart=null,pelletTaken=false,settleUntil=0,focusUntil=0;
+  let jaw=0,gill=0,brake=0,arrivalGuide=null;
+  const quiet=matchMedia('(prefers-reduced-motion:reduce)');
+  let paused=quiet.matches,last=0,acc=0,simulatedFrames=0,raf=0;
+  function setPause(value){
+    paused=value;pauseButton.textContent=paused?'继续':'暂停';startClock();
+  }
+  function ripple(x,y,heading=null){
+    if(heading===null){
+      const cells=[];
+      for(let row=Math.max(0,Math.floor((y-rippleReach)/ch));row<=Math.min(rows-1,Math.floor((y+rippleReach)/ch));row++)
+        for(let col=Math.max(0,Math.floor((x-rippleReach)/cw));col<=Math.min(cols-1,Math.floor((x+rippleReach)/cw));col++){
+          const dx=(col+.5)*cw-x,dy=(row+.5)*ch-y;
+          const facing=.5-.5*(.64*dx+.77*dy)/sqrt(dx*dx+dy*dy+16);
+          const frontLight=Math.round(85+170*facing),returnLight=Math.round(255-180*facing);
+          const distances=[];
+          for(let n=0;n<4;n++){
+            const distance=hypot(dx+(n&1?.25:-.25)*cw,dy+(n&2?.25:-.25)*ch);
+            distances.push(Math.min(Math.round(2*distance),rippleBins-1));
+          }
+          cells.push({key:row*cols+col,distances,frontLight,returnLight});
+        }
+      landingRipples.push({born:clock,cells});
+      if(landingRipples.length>7)landingRipples.shift();
+    }
+    propagate(x,y,heading===null?.92:1.05,true);
+  }
+  function drop(x,y){
+    if(pellets.length>=7)return;
+    ({x,y}=pelletLanding(x,y));
+    pellets.push({x,y,phase:between(0,2*PI),born:clock});
+    ripple(x,y);
+    if(pellets.length===1)noticeAt=clock+between(.32,.8);
+    status.textContent='一粒饵落在水面。';
+    if(paused)setPause(false);
+  }
+  function wanderPoint(){
+    const ahead=fish.yaw+between(-1.25,1.25), len=between(100,178);
+    let x=fish.x+len*cos(ahead),y=fish.y+len*sin(ahead);
+    if(hypot(x-R,y-R)>R-38){
+      const a=Math.atan2(fish.y-R,fish.x-R)+(Math.random()<.5?-1:1)*between(.65,1.65);
+      const r=between(87,167);x=R+r*cos(a);y=R+r*sin(a);
+    }
+    route={x,y};routeUntil=clock+between(2.2,5);
+  }
+  function beginExcursion(){
+    excursion=fish.yaw+between(-.78,.78);state='outward';
+    const reach=R+bodyLength+134;
+    route={x:R+reach*cos(excursion),y:R+reach*sin(excursion)};
+  }
+  function resumeWandering(){
+    state='wander';exitAt=clock+between(13,27);
+    wanderPoint();
+  }
+  function approachRoute(){
+    const start=shoulder(), heading=fish.yaw, radius=73, look=33;
+    const hx=cos(heading),hy=sin(heading);
+    const vx=meal.x-fish.x,vy=meal.y-fish.y;
+    if(vx*hx+vy*hy>=-2 && Math.abs(vx*hy-vy*hx)<Math.max(7,.38*hypot(vx,vy)))return null;
+    let best=null;
+    for(const lead of [0,46,100,155]){
+      for(const sign of [-1,1]){
+        const ox=start.x+lead*hx-sign*radius*hy,oy=start.y+lead*hy+sign*radius*hx;
+        const rx=meal.x-ox,ry=meal.y-oy,d=hypot(rx,ry);
+        if(d<=radius)continue;
+        const line=sqrt(d*d-radius*radius);
+        if(line<frontLength+look+6)continue;
+        const tangent=Math.atan2(ry,rx)+sign*Math.asin(radius/d);
+        const sweep=(sign*(tangent-heading)%(2*PI)+2*PI)%(2*PI);
+        const arc=sweep*radius;
+        const candidate={start,heading,lead,ox,oy,sign,radius,arc,cursor:0};
+        const cost=lead+arc+line;
+        if(!best||cost<best.cost)best={...candidate,cost};
+      }
+    }
+    return best;
+  }
+  function pointOnApproach(plan,d){
+    if(d<plan.lead)return {x:plan.start.x+d*cos(plan.heading),y:plan.start.y+d*sin(plan.heading)};
+    const travel=d-plan.lead, a=plan.heading+plan.sign*Math.min(travel,plan.arc)/plan.radius;
+    const straight=Math.max(0,travel-plan.arc);
+    return {x:plan.ox+plan.sign*plan.radius*sin(a)+straight*cos(a),
+      y:plan.oy-plan.sign*plan.radius*cos(a)+straight*sin(a)};
+  }
+  function beginApproach(){
+    let nearest=Infinity;
+    for(const p of pellets){
+      const distance=hypot(p.x-fish.x,p.y-fish.y);
+      if(distance<nearest){meal=p;nearest=distance;}
+    }
+    if(!meal)return;
+    state='approach';arrivalGuide=approachRoute();
+  }
+  function shoulder(){
+    return {x:fish.x-frontLength*cos(fish.yaw),y:fish.y-frontLength*sin(fish.yaw)};
+  }
+  function steerTo(point,dt,cruise,radius,slow){
+    const pivot=shoulder(),dx=point.x-pivot.x,dy=point.y-pivot.y;
+    const d=hypot(dx,dy),error=wrap(Math.atan2(dy,dx)-fish.yaw);
+    let request=2*sin(error)/Math.max(d,24);
+    if(Math.abs(error)>PI*.57)request=Math.sign(error)/radius;
+    desiredCurvature=Math.max(-1/radius,Math.min(1/radius,request));
+    const noseDistance=hypot(point.x-fish.x,point.y-fish.y);
+    const forward=.85+.15*Math.max(0,cos(error));
+    const tailSweep=cos(fish.beat-5.55);
+    const thrust=slow?1:1+drive*.12*(2*tailSweep*tailSweep-1);
+    const desired=(slow?Math.min(cruise,Math.max(4,(noseDistance-4)*1.07)):cruise)*forward*thrust;
+    fish.speed+=(desired-fish.speed)*(1-exp(-(slow?3.5:1.65)*dt));
+  }
+  function lips(){
+    const reach=.45+3.65*jaw;
+    return {x:fish.x+cos(fish.yaw)*reach,y:fish.y+sin(fish.yaw)*reach};
+  }
+  function step(dt){
+    clock+=dt;
+    for(const p of pellets){
+      if(state==='sip'&&p===meal)continue;
+      const drift=dt*smooth(.22,.70,clock-p.born);
+      const nx=p.x+drift*.69*cos(.58*clock+p.phase),ny=p.y+drift*.53*sin(.68*clock+p.phase);
+      if(hypot(nx-R,ny-R)<R-2){p.x=nx;p.y=ny;}
+    }
+    if(clock>=speedAt){
+      const kick=driveGoal<.5;
+      driveGoal=kick?between(.64,1):between(.12,.38);
+      glideSpeed=kick?between(56,84):between(22,45);
+      speedAt=clock+(kick?between(.65,1.45):between(1.35,3.1));
+    }
+    if(!meal && pellets.length && clock>=noticeAt && state!=='settle')beginApproach();
+    let effort=driveGoal;desiredCurvature=0;
+    if(state==='wander'){
+      if(clock>=exitAt)beginExcursion();
+      else if(clock>=routeUntil||hypot(route.x-fish.x,route.y-fish.y)<25)wanderPoint();
+    }
+    if(state==='wander'||state==='outward'||state==='inward'){
+      const transit=state!=='wander';
+      steerTo(route,dt,transit?glideSpeed+21:glideSpeed,transit?86:98,false);
+      if(state==='outward'&&(fish.x-R)*cos(excursion)+(fish.y-R)*sin(excursion)>R+bodyLength+67){
+        state='outside';returnAt=clock+between(.85,2.3);outsideTurn=Math.random()<.5?-1:1;
+      } else if(state==='inward'&&hypot(fish.x-R,fish.y-R)<R-47)resumeWandering();
+    } else if(state==='outside'){
+      desiredCurvature=outsideTurn/80;fish.speed+=(49-fish.speed)*(1-exp(-2*dt));
+      if(clock>=returnAt){
+        state='inward';const a=excursion+outsideTurn*between(.65,1.5);
+        route={x:R+105*cos(a),y:R+105*sin(a)};
+      }
+    } else if(state==='approach'){
+      const dist=hypot(meal.x-fish.x,meal.y-fish.y);
+      let guide=meal;
+      if(arrivalGuide){
+        arrivalGuide.cursor+=fish.speed*dt;
+        const next=arrivalGuide.cursor+34;
+        if(next<arrivalGuide.lead+arrivalGuide.arc+28)guide=pointOnApproach(arrivalGuide,next);
+        else arrivalGuide=null;
+      }
+      const close=!arrivalGuide&&dist<78;
+      steerTo(guide,dt,arrivalGuide?69:83,arrivalGuide?64:68,close);
+      effort=close?.19:.79;
+      const dx=meal.x-fish.x,dy=meal.y-fish.y;
+      const fore=dx*cos(fish.yaw)+dy*sin(fish.yaw);
+      const side=Math.abs(dy*cos(fish.yaw)-dx*sin(fish.yaw));
+      if(!arrivalGuide&&dist<18.5&&fore>=-2.0&&side<6.4&&fish.speed<27){
+        state='sip';sipAge=0;pelletTaken=false;sipStart={x:meal.x,y:meal.y};
+      }
+    } else if(state==='sip'){
+      sipAge+=dt;effort=.10;
+      const gape=smooth(.09,.245,sipAge)*(1-smooth(.32,.50,sipAge));
+      jaw=gape;gill=smooth(.21,.34,sipAge)*(1-smooth(.38,.60,sipAge));
+      fish.speed+=((1.8+2.4*gape)-fish.speed)*(1-exp(-12*dt));
+    } else if(state==='settle'){
+      effort=.18;fish.speed+=(8-fish.speed)*(1-exp(-2.9*dt));
+      gill=.22*Math.max(0,sin((clock-focusUntil)*9))*exp(-3*Math.max(0,clock-focusUntil));
+      if(clock>=settleUntil){gill=0;resumeWandering();noticeAt=clock+.16;}
+    }
+    const stopping=state==='sip'||state==='settle'||(state==='approach'&&!arrivalGuide&&hypot(meal.x-fish.x,meal.y-fish.y)<45);
+    brake+=((stopping?1:0)-brake)*(1-exp(-4*dt));
+    drive+=(effort-drive)*(1-exp(-2.8*dt));
+    fish.beat+=(1.0+3.8*drive+fish.speed*.011)*dt;
+    const pivot=shoulder();
+    curvature+=(desiredCurvature-curvature)*(1-exp(-dt/.22));
+    turnLoad+=(Math.max(-1,Math.min(1,desiredCurvature*76))-turnLoad)*(1-exp(-dt/.14));
+    const advance=fish.speed*dt,delta=curvature*advance;
+    const middle=fish.yaw+delta*.5;
+    fish.yaw=wrap(fish.yaw+delta);
+    fish.x=pivot.x+advance*cos(middle)+frontLength*cos(fish.yaw);
+    fish.y=pivot.y+advance*sin(middle)+frontLength*sin(fish.yaw);
+    if(state==='sip'){
+      const m=lips(), f=Math.pow(smooth(.12,.34,sipAge),1.4);
+      if(sipAge>=.09 && sipAge-dt<.09)ripple(m.x,m.y,fish.yaw);
+      if(meal&&!pelletTaken){
+        meal.x=sipStart.x+(m.x-sipStart.x)*f;meal.y=sipStart.y+(m.y-sipStart.y)*f;
+        if(sipAge>=.35&&hypot(meal.x-m.x,meal.y-m.y)<1.15){
+          pellets.splice(pellets.indexOf(meal),1);pelletTaken=true;
+        }
+      }
+      if(sipAge>=.60){
+        meal=null;state='settle';focusUntil=clock;settleUntil=clock+between(.58,1.08);
+        jaw=0;gill=.16;status.textContent='锦鲤收拢嘴，缓了一下。';
+      }
+    }
+    updatePads(dt);
+  }
+  function swim(){
+    const spine=[], ds=bodyLength/bodySections;
+    let x=fish.x,y=fish.y;
+    function tangent(u){
+      const sweep=smooth(.13,.94,u);
+      const phase=fish.beat-5.55*u;
+      const kick=(.058*u+.64*Math.pow(u,1.85))*drive;
+      const turning=-turnLoad*sweep*(.84+.26*cos(phase));
+      return fish.yaw+turning+kick*sin(phase);
+    }
+    for(let i=0;i<=bodySections;i++){
+      const u=i/bodySections,a=tangent(u),dx=cos(a),dy=sin(a);
+      const width=(1+.10*gill*exp(-Math.pow((u-.20)/.075,2)))*bodyScale*(49*Math.pow(Math.max(0,sin(PI*u)),.53)*(1-.91*u)+3.8*u*u);
+      const roll=.13*turnLoad+.045*sin(a+.65)+drive*(.055+.13*u)*sin(fish.beat-5.55*u);
+      spine.push({x,y,dx,dy,nx:-dy,ny:dx,width,roll,u});
+      const mid=tangent((i+.5)/bodySections);
+      x-=ds*cos(mid);y-=ds*sin(mid);
+    }
+    return {spine,beat:fish.beat,orbit:clock*.7};
+  }
+  function triangle(a,b,c) {
+    const ax=a[0], ay=a[1], bx=b[0]-ax, by=b[1]-ay, cx=c[0]-ax, cy=c[1]-ay;
+    const det=bx*cy-by*cx;
+    if(Math.abs(det)<.0001) return;
+    const inv=1/det;
+    const x0=Math.max(0,Math.floor(Math.min(ax,b[0],c[0]))), x1=Math.min(sw-1,Math.ceil(Math.max(ax,b[0],c[0])));
+    const y0=Math.max(0,Math.floor(Math.min(ay,b[1],c[1]))), y1=Math.min(sh-1,Math.ceil(Math.max(ay,b[1],c[1])));
+    const data=frame.data;
+    for(let y=y0;y<=y1;y++) for(let x=x0;x<=x1;x++) {
+      const px=x+.5-ax, py=y+.5-ay;
+      const s=(px*cy-py*cx)*inv, v=(bx*py-by*px)*inv, q=1-s-v;
+      if(s<-.0001 || v<-.0001 || q<-.0001) continue;
+      const p=4*(y*sw+x);
+      for(let k=0;k<3;k++) data[p+k]=q*a[k+2]+s*b[k+2]+v*c[k+2];
+      data[p+3]=255;
+    }
+  }
+  function surface(lengthSteps,widthSteps,vertex) {
+    let previous;
+    for(let i=0;i<=lengthSteps;i++) {
+      const row=[];
+      for(let j=0;j<=widthSteps;j++) {
+        const p=vertex(i,i/lengthSteps,2*j/widthSteps-1);
+        p[0]*=sw/W;p[1]*=sh/H;row.push(p);
+        if(i && j) {
+          triangle(previous[j-1],previous[j],row[j]);
+          triangle(previous[j-1],row[j],row[j-1]);
+        }
+      }
+      previous=row;
+    }
+  }
+
+  function pectoral(pose, side) {
+    const s=pose.spine[Math.round(bodySections*.31)], stroke=sin(pose.beat-.6+side*.48);
+    const open=.59+(.16+.08*drive)*stroke+.18*brake+.105*side*turnLoad;
+    const face=side*(s.nx*.72+s.ny*.35);
+    surface(13,8,(_,u,v)=>{
+      const breadth=17*Math.pow(Math.max(0,sin(PI*u)),.74);
+      const along=bodyScale*(-(16+15*(1-open))*u-15*u*u+v*breadth);
+      const across=side*(s.width*.69+bodyScale*(17+43*open)*u);
+      const x=s.x+s.dx*along+s.nx*across, y=s.y+s.dy*along+s.ny*across;
+      const feather=(.30+.70*(1-Math.pow(Math.abs(v),2)))*(.66+.34*sin(PI*u));
+      const facing=.12+.83*smooth(-.72,.74,face+.71*stroke+.34*v-.20*u);
+      const ray=.81+.19*cos(18*v+1.6*u);
+      const glint=345*facing*feather*ray;
+      return [x,y,14+glint,18+glint*1.03,30+glint*1.12];
+    });
+  }
+
+  function tail(pose) {
+    const s=pose.spine[bodySections],beat=pose.beat, bend=sin(beat-6.45);
+    const finLag=.56*drive*(sin(beat-5.55)-bend)+.11*turnLoad;
+    surface(17,10,(_,u,v)=>{
+      const spread=(5+20*u*u)*(.74+.29*cos(beat-5.6));
+      const fork=22*u*u*(1-v*v);
+      const along=bodyScale*(-u*72+fork);
+      const across=bodyScale*(42*u*u*finLag+v*spread);
+      const x=s.x+s.dx*along+s.nx*across, y=s.y+s.dy*along+s.ny*across;
+      const facing=smooth(-.83,.88,.72*bend+.58*(s.nx*.7-s.ny*.25)+v*.46+.22*u);
+      const rim=(.32+.68*(1-Math.pow(Math.abs(v),3)))*(.81+.19*cos(17*v));
+      const white=smooth(.13,.85,u)*rim*(.27+1.40*facing);
+      const amber=(1-smooth(.04,.85,u))*(.38+.92*facing)*rim;
+      return [x,y,8+239*white+243*amber,8+242*white+74*amber,14+253*white+7*amber];
+    });
+  }
+
+  function shadeBody(pose) {
+    surface(bodySections,16,(i,u,v)=>{
+      const s=pose.spine[i];
+      const extension=4.25*jaw*exp(-u/.07);
+      const width=s.width+2.65*jaw*exp(-u/.026);
+      const x=s.x+s.dx*extension+s.nx*v*width, y=s.y+s.dy*extension+s.ny*v*width;
+      const crown=sqrt(Math.max(0,1-v*v));
+      const along=.57*exp(-u*11)-.16*u+.085*sin(u*9+.6);
+      const across=v*cos(s.roll)+crown*sin(s.roll);
+      const z=crown*cos(s.roll)-v*sin(s.roll);
+      const inv=1/sqrt(1+along*along);
+      const nx=(along*s.dx+across*s.nx)*inv, ny=(along*s.dy+across*s.ny)*inv;
+      const nz=z*inv;
+      const diffuse=Math.max(0,-.50*nx-.46*ny+.73*nz);
+      const hot=Math.pow(Math.max(0,-.273*nx-.252*ny+.928*nz),23);
+      const band=.5+.5*cos(.032*x+.018*y+.9*sin(.021*y-pose.orbit));
+      const pool=.72+.28*band;
+      const gloss=hot*(.42+1.02*band)*(.78+.22*cos(20*u+3*v));
+      const stamp=sin(17*u+2.2*sin(3.7*v))+.51*cos(24*u-3*v)+.32*sin(7*v+3*u);
+      const gold=smooth(.05,1.19,stamp);
+      const pearl=smooth(1.06,1.60,stamp)*smooth(.10,.26,u);
+      const flank=.29+.71*crown;
+      const light=(.35+1.22*diffuse)*pool*flank;
+      const mottling=sin(46*u+4*v+2*cos(8*v))+.64*cos(25*u-5*v);
+      const fleck=smooth(.5,1.45,mottling)*smooth(.13,.25,u)*(.32+.68*hot)*band*crown;
+      const scales=.94+.06*cos(48*PI*u+2.5*sin(10*v))*cos(14*v);
+      const eye=exp(-Math.pow((u-.085)/.016,2)-Math.pow((Math.abs(v)-.74)/.16,2));
+      const base=light*scales*(1-.88*eye);
+      return [x,y,260*base+185*gloss+105*fleck,(19+77*gold+160*pearl)*base+214*gloss+146*fleck,
+        (5+8*gold+194*pearl)*base+78*gloss+117*fleck];
+    });
+  }
+
+  function waveBand(distance,centre,inverseWidth,amplitude){
+    const t=(distance-centre)*inverseWidth;
+    return Math.round(amplitude*Math.max(0,1-t*t)**2);
+  }
+  function sampleLandingRipples(){
+    rippleLevels.fill(0);
+    while(landingRipples.length&&clock-landingRipples[0].born>=rippleLife)landingRipples.shift();
+    for(const ripple of landingRipples){
+      const age=clock-ripple.born;
+      if(age<=0||age>=rippleLife)continue;
+      const front=32*age+5*(1-exp(-6*age)),returnAge=Math.max(0,age-.19);
+      const rebound=27*returnAge+3*(1-exp(-5*returnAge));
+      const fade=(1-smooth(.79,rippleLife,age))/(1+.014*front);
+      const frontAmplitude=255*fade*smooth(0,.085,age),returnAmplitude=150*fade*smooth(0,.18,returnAge);
+      const frontWidth=1/(5.4+1.3*age),returnWidth=1/(4.3+.85*returnAge);
+      for(let bin=0;bin<rippleBins;bin++){
+        leadBand[bin]=waveBand(.5*bin,front,frontWidth,frontAmplitude);
+        returnBand[bin]=waveBand(.5*bin,rebound,returnWidth,returnAmplitude);
+      }
+      for(const cell of ripple.cells){
+        let outer=0,inner=0;
+        for(const bin of cell.distances){
+          outer+=leadBand[bin];inner+=returnBand[bin];
+        }
+        if(!outer&&!inner)continue;
+        const light=(outer*cell.frontLight+inner*cell.returnLight)/(4*255);
+        const k=cell.key*3;
+        const open=1-smooth(8,86,Math.max(sums[k],sums[k+1],sums[k+2])/(sub*sub));
+        rippleLevels[cell.key]=Math.max(rippleLevels[cell.key], Math.min(255,Math.round(light*open)));
+      }
+    }
+  }
+  function paintSubjects() {
+    const pose=currentPose||swim();
+    frame.data.fill(0);
+    if(hypot(fish.x-R,fish.y-R)<R+bodyLength+70){
+      tail(pose);pectoral(pose,-1);pectoral(pose,1);shadeBody(pose);
+    }
+    sampleLeaves();
+    keys.clearRect(0,0,W,H);
+    keys.font='500 8px Arial, sans-serif';
+    keys.textAlign='center';keys.textBaseline='middle';
+    sums.fill(0);
+    for(let p=0;p<keyOfPixel.length;p++) {
+      const off=p*4;if(!frame.data[off+3]) continue;
+      const k=keyOfPixel[p];
+      sums[k]+=frame.data[off];sums[k+1]+=frame.data[off+1];sums[k+2]+=frame.data[off+2];
+    }
+    samplePellets();
+    sampleLandingRipples();
+    glowInput.fill(0);
+    for(let n=0;n<cols*rows;n++) {
+      const k=n*3;
+      const x=(n%cols)*cw, y=Math.floor(n/cols)*ch;
+      const wave=rippleLevels[n]/255;
+      if(wave){
+        glowInput[k]=Math.round(52*wave);glowInput[k+1]=Math.round(88*wave);glowInput[k+2]=Math.round(96*wave);
+        keys.fillStyle=rgba(76,117,122,wave*145/255);
+        keys.fillRect(x+1,y+1.1,cw-2,ch-2.2);
+        keys.strokeStyle=rgba(87,131,137,wave*126/255);
+        keys.lineWidth=.65;keys.strokeRect(x+1.25,y+1.3,cw-2.5,ch-2.6);
+        const crest=clamp((rippleLevels[n]-48)*3/255);
+        keys.fillStyle=rgba(166,202,201,wave*250/255*(1-crest));
+        keys.fillText('·',x+cw*.5,y+ch*.54);
+        keys.fillStyle=rgba(166,202,201,wave*250/255*crest);
+        keys.fillText(':',x+cw*.5,y+ch*.54);
+      }
+      const gain=1.27/(sub*sub);
+      const r=Math.min(255,sums[k]*gain), green=Math.min(255,sums[k+1]*gain), b=Math.min(255,sums[k+2]*gain);
+      const peak=Math.max(r,green,b)/255;
+      if(peak<.026) continue;
+      glowInput[k]=Math.max(glowInput[k],Math.round(r));
+      glowInput[k+1]=Math.max(glowInput[k+1],Math.round(green));
+      glowInput[k+2]=Math.max(glowInput[k+2],Math.round(b));
+      const lum=(.213*r+.715*green+.072*b)/255;
+      const strength=.75*peak+.25*lum;
+      const fill=smooth(.09,.76,strength);
+      const edge=smooth(.04,.60,strength);
+      keys.fillStyle=rgba(r,green,b,.14+.84*fill);
+      keys.fillRect(x+1,y+1.1,cw-2,ch-2.2);
+      keys.strokeStyle=rgba(r+18,green+12,b+9,.20+.66*edge);
+      keys.lineWidth=.65;keys.strokeRect(x+1.25,y+1.3,cw-2.5,ch-2.6);
+      {
+        const index=Math.max(1,Math.round((ramp.length-1)*Math.pow(strength,.76)));
+        const darkInk=smooth(.64,.87,lum);
+        const leafTint=smooth(0,44,green-r);
+        keys.fillStyle=rgba((r*.54+119-62*leafTint)*(1-.78*darkInk),(green*.59+94-7*leafTint)*(1-.78*darkInk),
+          (b*.70+67-18*leafTint)*(1-.75*darkInk),smooth(.02,.51,strength));
+        keys.fillText(ramp[index],x+cw*.5,y+ch*.54);
+      }
+    }
+    for(let y=0;y<rows;y++)for(let x=0;x<cols;x++)for(let c=0;c<3;c++){
+      const i=(y*cols+x)*3+c;
+      glowHorizontal[i]=((x?glowInput[i-3]:0)+2*glowInput[i]+(x+1<cols?glowInput[i+3]:0)+2)>>2;
+    }
+    for(let y=0;y<rows;y++)for(let x=0;x<cols;x++){
+      const key=y*cols+x;
+      for(let c=0;c<3;c++){
+        const i=key*3+c;
+        glowFrame.data[key*4+c]=((y?glowHorizontal[i-cols*3]:0)+2*glowHorizontal[i]+
+          (y+1<rows?glowHorizontal[i+cols*3]:0)+16)>>5;
+      }
+      glowFrame.data[key*4+3]=255;
+    }
+    glow.putImageData(glowFrame,0,0);
+    ctx.drawImage(glow.canvas,0,0,W,H);
+    ctx.drawImage(keys.canvas,0,0);
+  }
+
+  let currentPose=null, lastTailStroke=0;
+  const surfaceWaves=[];
+  function propagate(x,y,energy,feeding=false){
+    if(!pads.some(p=>hypot(x-p.x,y-p.y)<p.r+101))return;
+    surfaceWaves.push({x,y,energy,feeding,born:clock});
+    if(surfaceWaves.length>14)surfaceWaves.shift();
+  }
+  function placePad(p){
+    const a=clock*.91-p.x*.017+p.y*.009;
+    const b=clock*1.21+p.x*.009+p.y*.016+p.angle*.19;
+    const drift=sin(a),cross=sin(b),lift=cos(a)*.70+cos(b)*.30;
+    const roll=1.28-.013*p.r;
+    p.cx=p.x+p.sx+4.9*drift+1.8*cross;
+    p.cy=p.y+p.sy+3.9*cos(a)+2.4*cross;
+    p.orientation=p.angle+p.yaw+roll*(.14*drift+.066*cos(b));
+    p.pitch=.14+roll*(.24*lift+.070*cross)+p.rock;
+    p.bank=-.08+roll*(.16*cross-.090*drift)-.48*p.rock;
+  }
+  function plantBeds(){
+    for(const [x,y,r,aspect,angle,tone] of [
+      [97,345,26.5,.95,-1.05,.96], [61,370,13.5,.91,.76,.76],
+      [364,117,18.8,.94,2.50,.85], [389,96,9.4,.89,-.42,.67]
+    ]){
+      const p={x,y,r,aspect,angle,tone,sx:0,sy:0,vx:0,vy:0,yaw:0,omega:0,rock:0,rockRate:0};
+      placePad(p);pads.push(p);
+    }
+  }
+  function updatePads(dt){
+    currentPose=swim();
+    const spine=currentPose.spine,tail=spine[bodySections];
+    const tip={x:tail.x-30*tail.dx+7*sin(fish.beat-6)*tail.nx,
+      y:tail.y-30*tail.dy+7*sin(fish.beat-6)*tail.ny,dx:tail.dx,dy:tail.dy};
+    const stroke=Math.floor((fish.beat-5.55)/PI);
+    if(stroke!==lastTailStroke && drive>.26 && fish.speed>20){
+      propagate(tip.x,tip.y,clamp(fish.speed/79)*(.38+.64*drive));
+    }
+    lastTailStroke=stroke;
+    while(surfaceWaves.length && clock-surfaceWaves[0].born>3.2)surfaceWaves.shift();
+    const sources=[spine[5],spine[22],tail,tip];
+    for(const p of pads){
+      let fx=0,fy=0,twist=0,swell=0;
+      for(let j=0;j<sources.length;j++){
+        const s=sources[j],dx=p.cx-s.x,dy=p.cy-s.y,dist=hypot(dx,dy);
+        const falloff=Math.pow(clamp(1-dist/(p.r+48)),2);
+        if(!falloff)continue;
+        const weight=falloff*(j<2?.70:1.06)*clamp(fish.speed/72+.13);
+        const wake=j<2?0:.61*sin(fish.beat-5.9);
+        fx+=weight*(1.75*dx/(dist+3)+s.dx*.85-s.dy*wake);
+        fy+=weight*(1.75*dy/(dist+3)+s.dy*.85+s.dx*wake);
+        twist+=weight*(s.dx*dy-s.dy*dx)/(dist+3);
+      }
+      for(const w of surfaceWaves){
+        const dx=p.cx-w.x,dy=p.cy-w.y,dist=hypot(dx,dy);
+        const edge=Math.max(0,dist-p.r*.66);
+        const t=clock-w.born-edge/(w.feeding?42:79);
+        if(t<=0 || t>1.85 || edge>=96)continue;
+        const crest=w.energy*Math.pow(1-edge/96,1.5)*sin(5.5*t)*exp(-1.65*t);
+        fx+=crest*2.4*dx/(dist+1);fy+=crest*2.4*dy/(dist+1);
+        twist+=crest*.50*(dy*cos(p.angle)-dx*sin(p.angle))/(dist+1);
+        swell+=crest;
+      }
+      const gain=Math.min(4.4,8.5/Math.max(.1,hypot(fx,fy)));
+      const stiffness=10+42/p.r,damping=3.7+5/p.r;
+      p.vx+=((fx*gain-p.sx)*stiffness-p.vx*damping)*dt;
+      p.vy+=((fy*gain-p.sy)*stiffness-p.vy*damping)*dt;
+      p.sx+=p.vx*dt;p.sy+=p.vy*dt;
+      const spin=Math.max(-.21,Math.min(.21,twist*.15));
+      p.omega+=((spin-p.yaw)*12-p.omega*3.5)*dt;
+      p.yaw+=p.omega*dt;
+      const tilt=Math.max(-.26,Math.min(.26,.19*swell+.069*(fx*cos(p.angle)+fy*sin(p.angle))));
+      p.rockRate+=((tilt-p.rock)*21-4.1*p.rockRate)*dt;
+      p.rock+=p.rockRate*dt;
+      placePad(p);
+    }
+  }
+  function openWater(x,y){
+    for(const p of pads){
+      const dx=x-p.cx,dy=y-p.cy,d=hypot(dx,dy);
+      if(d<p.r+3){
+        const a=d>.1?Math.atan2(dy,dx):p.angle;
+        x=p.cx+(p.r+4)*cos(a);y=p.cy+(p.r+4)*sin(a);
+      }
+    }
+    return {x,y};
+  }
+  function pelletLanding(x,y){
+    const point=openWater(x,y);
+    const col=Math.floor(point.x/cw),row=Math.floor(point.y/ch);
+    let best=Infinity,landing=point;
+    for(let j=row-2;j<=row+2;j++)for(let i=col-2;i<=col+2;i++){
+      const cx=(i+.5)*cw,cy=(j+.5)*ch;
+      if(hypot(cx-R,cy-R)>R-.5*hypot(cw,ch))continue;
+      if(pads.some(p=>hypot(cx-p.cx,cy-p.cy)<p.r+2))continue;
+      const occupied=pellets.some(p=>Math.floor(p.x/cw)===i&&Math.floor(p.y/ch)===j);
+      const cost=hypot(cx-point.x,cy-point.y)+(occupied?W:0);
+      if(cost<best){best=cost;landing={x:cx,y:cy};}
+    }
+    return landing;
+  }
+  function samplePellets(){
+    const samples=sub*sub;
+    for(const p of pellets){
+      const gx=p.x/cw-.5,gy=p.y/ch-.5,i=Math.floor(gx),j=Math.floor(gy);
+      const tx=smooth(.29,.71,gx-i),ty=smooth(.29,.71,gy-j);
+      const lip=p===meal&&state==='sip'?lips():null;
+      const visible=lip?smooth(.12,2.8,hypot(lip.x-p.x,lip.y-p.y)):1;
+      const age=clock-p.born;
+      const landingGlint=exp(-3.8*age);
+      const rocking=cos(2.2*age+p.phase);
+      const sheen=1+.24*landingGlint+.14*(1-landingGlint)*rocking;
+      for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){
+        const col=i+dx,row=j+dy;
+        const cover=visible*(dx?tx:1-tx)*(dy?ty:1-ty);
+        if(!cover||col<0||col>=cols||row<0||row>=rows)continue;
+        const k=3*(row*cols+col),lit=cover*samples*sheen;
+        sums[k]=sums[k]*(1-cover)+148*lit;
+        sums[k+1]=sums[k+1]*(1-cover)+107*lit;
+        sums[k+2]=sums[k+2]*(1-cover)+51*lit;
+      }
+    }
+  }
+  const leafMapSize=64,leafUV=1.10;
+  function leafRelief(u,v){
+    const r=hypot(u,v),a=Math.atan2(v+.035,u+.14);
+    const spokes=Math.pow(.5+.5*cos(5*a+.55*r+.30*sin(2*a)),8)*smooth(.10,.40,r)*(1-smooth(.82,1.05,r));
+    const cup=exp(-12*((u+.14)*(u+.14)+(v+.035)*(v+.035)));
+    const rim=exp(-Math.pow((r-.91)/.12,2));
+    const tilt=.094*u*v+.095*v*v+.046*u*u;
+    return tilt-.089*cup+.038*spokes+.026*rim;
+  }
+  function bakeLeaf(){
+    const values=new Uint8Array(leafMapSize*leafMapSize*4), du=2*leafUV/(leafMapSize-1);
+    for(let j=0;j<leafMapSize;j++)for(let i=0;i<leafMapSize;i++){
+      const u=i*du-leafUV,v=j*du-leafUV,r=hypot(u,v),a=Math.atan2(v,u);
+      const edge=1+.036*sin(3*a+.2)+.024*cos(5*a-.62);
+      const cleft=Math.abs(v-.035+.08*u*u)-Math.max(0,u+.115)*.46;
+      const coverage=smooth(-du*.62,du*.62,Math.min(edge-r,u>-.115?cleft:1));
+      const k=(j*leafMapSize+i)*4;
+      values[k+3]=Math.round(255*coverage);
+      if(!coverage)continue;
+      const nx=(leafRelief(u-du,v)-leafRelief(u+du,v))/(2*du);
+      const ny=(leafRelief(u,v-du)-leafRelief(u,v+du))/(2*du);
+      values[k]=Math.round(128+116*Math.max(-1,Math.min(1,nx)));
+      values[k+1]=Math.round(128+116*Math.max(-1,Math.min(1,ny)));
+      const ridges=Math.pow(.5+.5*cos(5*Math.atan2(v+.035,u+.14)+.52*r),7)*smooth(.13,.42,r);
+      const hub=exp(-17*((u+.14)*(u+.14)+(v+.035)*(v+.035)));
+      values[k+2]=Math.round(255*clamp(.60+.20*ridges-.42*hub-.14*r+.09*v));
+    }
+    return values;
+  }
+  const leafMap=bakeLeaf();
+  function sampleLeaves(){
+    const texScale=(leafMapSize-1)/(2*leafUV),texMid=(leafMapSize-1)*.5;
+    const pw=W/sw,ph=H/sh,scene=frame.data;
+    for(const p of pads){
+      const hx=cos(p.orientation),hy=sin(p.orientation);
+      const invU=1/(p.r*cos(p.pitch)),invV=1/(p.r*p.aspect*cos(p.bank));
+      const shear=sin(p.pitch)*sin(p.bank)*p.aspect;
+      const ux=hx*invU+hy*invV*shear,uy=hy*invU-hx*invV*shear;
+      const vx=-hy*invV,vy=hx*invV;
+      const duX=pw*.25*ux,duY=ph*.25*uy,dvX=pw*.25*vx,dvY=ph*.25*vy;
+      const lightU=-.26*hx-.31*hy-sin(p.pitch);
+      const lightV=.26*hy-.31*hx-sin(p.bank);
+      const extent=p.r*1.13;
+      const left=Math.max(0,Math.floor((p.cx-extent)/pw)),right=Math.min(sw-1,Math.ceil((p.cx+extent)/pw));
+      const top=Math.max(0,Math.floor((p.cy-extent)/ph)),bottom=Math.min(sh-1,Math.ceil((p.cy+extent)/ph));
+      for(let j=top;j<=bottom;j++)for(let i=left;i<=right;i++){
+        const dx=(i+.5)*pw-p.cx,dy=(j+.5)*ph-p.cy;
+        const midU=ux*dx+uy*dy,midV=vx*dx+vy*dy;
+        let alpha=0,red=0,green=0,blue=0;
+        for(let n=0;n<4;n++){
+          const xSign=(n&1)?1:-1,ySign=(n&2)?1:-1;
+          const u=midU+xSign*duX+ySign*duY,v=midV+xSign*dvX+ySign*dvY;
+          const tx=texMid+u*texScale,ty=texMid+v*texScale;
+          if(tx<0||ty<0||tx>=leafMapSize-1||ty>=leafMapSize-1)continue;
+          const xi=Math.floor(tx),yi=Math.floor(ty),bx=tx-xi,by=ty-yi;
+          let cover=0,nx=0,ny=0,pigment=0;
+          for(let q=0;q<4;q++){
+            const k=((yi+(q>>1))*leafMapSize+xi+(q&1))*4;
+            const weight=((q&1)?bx:1-bx)*((q&2)?by:1-by)*leafMap[k+3]/255;
+            cover+=weight;nx+=(leafMap[k]-128)*weight;ny+=(leafMap[k+1]-128)*weight;
+            pigment+=leafMap[k+2]*weight;
+          }
+          if(cover<.001)continue;
+          nx/=116*cover;ny/=116*cover;pigment/=255*cover;
+          const lambert=clamp(.55+.50*(nx*lightU+ny*lightV)-.21*dx/p.r-.14*dy/p.r);
+          const h=(nx-lightU)*(nx-lightU)+(ny-lightV)*(ny-lightV);
+          const wet=exp(-12*h)*(.55+.45*smooth(.05,.82,hypot(u,v)));
+          const lit=(.35+.41*lambert+.29*pigment)*p.tone;
+          alpha+=cover;red+=cover*(20+63*lit+32*wet);
+          green+=cover*(33+102*lit+39*wet);blue+=cover*(29+69*lit+37*wet);
+        }
+        if(alpha<=0)continue;
+        const k=(j*sw+i)*4,rest=1-alpha*.25;
+        scene[k]=scene[k]*rest+red*.25;scene[k+1]=scene[k+1]*rest+green*.25;
+        scene[k+2]=scene[k+2]*rest+blue*.25;scene[k+3]=255;
+      }
+    }
+  }
+  function mouth(){
+    if(state!=='sip'&&state!=='settle')return;
+    const m=lips(),swell=Math.max(jaw,.26*gill);
+    if(swell<.035)return;
+    ctx.save();ctx.translate(m.x,m.y);ctx.rotate(fish.yaw);
+    const breadth=1.2+2.1*jaw,depth=.7+1.45*jaw;
+    const skin=ctx.createLinearGradient(-10,0,1,0);
+    skin.addColorStop(0,'rgba(155,49,21,0)');skin.addColorStop(.6,rgba(177,68,28,.78*swell));
+    skin.addColorStop(1,rgba(219,112,49,.90*swell));
+    ctx.beginPath();ctx.moveTo(-11,-4);ctx.quadraticCurveTo(-4,-breadth-.4,0,-breadth);
+    ctx.lineTo(0,breadth);ctx.quadraticCurveTo(-5,breadth+.8,-11,4);ctx.closePath();
+    ctx.fillStyle=skin;ctx.fill();
+    ctx.beginPath();ctx.ellipse(0,0,depth,breadth,0,0,2*PI);
+    ctx.fillStyle=rgba(54,28,18,.91*swell);ctx.fill();
+    ctx.beginPath();ctx.ellipse(0,0,depth,breadth,0,-1.78,1.50);
+    ctx.strokeStyle=rgba(241,154,82,.83*swell);ctx.lineWidth=1;ctx.stroke();
+    ctx.restore();
+  }
+  function drawSurface(){
+    ctx.clearRect(0,0,W,H);ctx.save();ctx.beginPath();ctx.arc(R,R,R-.5,0,2*PI);ctx.clip();
+    ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);paintSubjects();mouth();ctx.restore();
+  }
+  function tick(now){
+    raf=0;
+    if(paused||document.hidden)return;
+    if(last)acc+=Math.min(.12,(now-last)/1000);
+    last=now;
+    const steps=Math.floor(acc*60);
+    for(let i=0;i<steps;i++)step(1/60);
+    acc-=steps/60;
+    simulatedFrames+=steps;
+    if(simulatedFrames>=2){drawSurface();simulatedFrames%=2;}
+    raf=requestAnimationFrame(tick);
+  }
+  function startClock(){
+    if(raf)cancelAnimationFrame(raf);
+    raf=0;last=0;acc=0;simulatedFrames=0;drawSurface();
+    if(!paused&&!document.hidden)raf=requestAnimationFrame(tick);
+  }
+  function pointerPosition(e){
+    const box=canvas.getBoundingClientRect();
+    return {x:(e.clientX-box.left)*W/box.width,y:(e.clientY-box.top)*H/box.height};
+  }
+  let pressed=null;
+  canvas.addEventListener('pointerdown',e=>{
+    if(!e.isPrimary||e.button!==0)return;
+    pressed={id:e.pointerId,...pointerPosition(e)};canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointercancel',()=>{pressed=null;});
+  canvas.addEventListener('pointerup',e=>{
+    if(!pressed||pressed.id!==e.pointerId)return;
+    const p=pointerPosition(e),start=pressed;pressed=null;
+    if(hypot(p.x-start.x,p.y-start.y)>25)return;
+
+    if(hypot(p.x-R,p.y-R)<R-2)drop(p.x,p.y);
+  });
+  feedButton.addEventListener('click',()=>{
+    const a=between(0,2*PI),r=between(38,145);
+    drop(R+r*cos(a),R+r*sin(a));
+  });
+  pauseButton.addEventListener('click',()=>setPause(!paused));
+  document.addEventListener('visibilitychange',startClock);
+  quiet.addEventListener('change',e=>{if(e.matches)setPause(true);});
+  plantBeds();
+  setPause(paused);
+})();
+</script>
+</body>
+</html>

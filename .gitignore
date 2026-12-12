@@ -1,0 +1,12 @@
+/build/
+/components/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/.cache/
+__pycache__/
+.venv/
+.vscode/
+.DS_Store
+*.ppm
+/koi-check

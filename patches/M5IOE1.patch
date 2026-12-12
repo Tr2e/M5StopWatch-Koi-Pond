@@ -1,0 +1,19 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,0 +13 @@
++idf_component_optional_requires(PUBLIC M5GFX)
+diff --git a/src/M5IOE1_i2c_compat.h b/src/M5IOE1_i2c_compat.h
+--- a/src/M5IOE1_i2c_compat.h
++++ b/src/M5IOE1_i2c_compat.h
+@@ -270,9 +270,1 @@
+-#if defined(_I2C_BUS_H_)
+-#error \
+-    "[M5IOE1] i2c_bus cannot be used together with M5GFX/M5Unified. " \
+-    "M5GFX registers driver_ng via i2c_new_master_bus() during global construction. " \
+-    "BACKWARD_CONFIG=y: i2c_bus.c calls i2c_driver_install() (legacy driver) -> runtime abort() in check_i2c_driver_conflict(). " \
+-    "BACKWARD_CONFIG=n: i2c_bus_v2.c calls i2c_new_master_bus() on the same port -> undefined behaviour. " \
+-    "Fix: use ioe1.begin(&M5.In_I2C, addr, freq) and set I2C_USE_MODE=0."
+-#endif
+-#define M5IOE1_HAS_I2C_BUS 0
++#define M5IOE1_HAS_I2C_BUS 1
